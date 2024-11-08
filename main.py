@@ -20,7 +20,7 @@ Cilent = commands.Bot(command_prefix='?',
                       description=description,
                       intents=intents)
 
-domain_of_shame_messages = Set()
+domain_of_shame_messages = set()
 
 
 @Cilent.event

@@ -38,7 +38,7 @@ async def on_reaction_add(reaction, member):
   message = reaction.message
   message_id = message.id
 
-  if (reaction.emoji == '💀') and (reaction.count == 6):
+  if (reaction.emoji == '💀') and (reaction.count == 1):
     embed = discord.Embed(color=14706066) #15105570
 
     embed.set_author(name=reaction.message.author.name,

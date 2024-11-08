@@ -45,6 +45,7 @@ async def on_reaction_add(reaction, member):
 
    
     embed = discord.Embed(color=14706066) #15105570
+   
     
     embed.set_author(name=reaction.message.author.name,
                      icon_url=reaction.message.author.avatar)

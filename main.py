@@ -140,7 +140,8 @@ async def kys(ctx):
     gif_url = 'https://media1.tenor.com/m/9TN8lW2ubmYAAAAd/jjk-mahoraga.gif'
     await ctx.send(gif_url)
 
-
+ activity = discord.Activity(type=discord.ActivityType.watching, name="Observing the peasants")
+ await client.change_presence(activity=activity, status=discord.Status.online)
 
 Cilent.run(
   os.getenv('token'))

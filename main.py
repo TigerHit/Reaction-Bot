@@ -41,26 +41,19 @@ async def on_reaction_add(reaction, member):
   message_id = message.id
 
   if (reaction.emoji == '💀') and (reaction.count == 1) and (message_id not in domain_of_shame_messages):
-   domain_of_shame_messages.add(message_id)
-
-   
-    embed = discord.Embed(color=14706066) #15105570
-   
+   domain_of_shame_messages.add(message_id) 
     
-    embed.set_author(name=reaction.message.author.name,
-                     icon_url=reaction.message.author.avatar)
-    embed.add_field(name='"' + reaction.message.content + '"', value='')
-    embed.add_field(name=message.jump_url, value='')
-
-    embed.set_image(
-        url='https://media1.tenor.com/m/hp1qKBQclPMAAAAC/jujutsu-kaisen-shibuya-arc-sukuna-domain-expansion.gif')
-    
-    if len(message.attachments) > 0:
+  embed = discord.Embed(color=14706066) #15105570
+  embed.set_author(name=reaction.message.author.name, icon_url=reaction.message.author.avatar)
+  embed.add_field(name='"' + reaction.message.content + '"', value='')
+  embed.add_field(name=message.jump_url, value='')
+  embed.set_image(url='https://media1.tenor.com/m/hp1qKBQclPMAAAAC/jujutsu-kaisen-shibuya-arc-sukuna-domain-expansion.gif')
+  if len(message.attachments) > 0:
       embed.set_image(url=message.attachments[0].url)
 
     #f"💀 {reaction.count} {reaction.message.channel.name}"
-    embed.timestamp = datetime.datetime.now()
-    await schannel.send(embed=embed)
+  embed.timestamp = datetime.datetime.now()
+  await schannel.send(embed=embed)
 
 
 @Cilent.command()

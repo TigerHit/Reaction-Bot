@@ -39,9 +39,13 @@ async def on_reaction_add(reaction, member):
   schannel = guild.get_channel(1174819165987680256) 
   message = reaction.message
   message_id = message.id
+   if reaction.emoji == '💀' and reaction.count == 1:
+        message = reaction.message
+        message_id = message.id
 
-  if (reaction.emoji == '💀') and (reaction.count == 1) and (message_id not in domain_of_shame_messages):
-   domain_of_shame_messages.add(message_id) 
+        # If the message has not already been sent to the Domain of Shame
+        if message_id not in domain_of_shame_messages:
+            domain_of_shame_messages.add(message_id)
     
   embed = discord.Embed(color=14706066) #15105570
   embed.set_author(name=reaction.message.author.name, icon_url=reaction.message.author.avatar)

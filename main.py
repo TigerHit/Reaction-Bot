@@ -50,7 +50,7 @@ async def on_ready():
     print('--------')
     load_data()  # Load the data when the bot starts
 
-    activity = discord.Activity(type=discord.ActivityType.watching, name="Observing the peasants")
+    activity = discord.Activity(type=discord.ActivityType.watching, name="Skulls")
     await Cilent.change_presence(activity=activity, status=discord.Status.online)
 
 

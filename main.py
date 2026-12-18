@@ -76,6 +76,7 @@ async def initialize_database():
                     """,
                     (int(message_id),)
                 )
+    print("Connected to Neon PostgreSQL database.")
 
 async def update_skull_count(guild_id, user_id, amount):
     """Atomically update a member's skull count without allowing negatives."""
@@ -194,12 +195,13 @@ async def send_domain_of_shame(message):
             name=message.author.display_name,
             icon_url=message.author.display_avatar.url
         )
+        quoted_message = message.content or "No text content"
         embed.add_field(
-            name="Message",
-            value=message.content[:1024] or "*No text content*",
+            name=f'**"{quoted_message[:256]}"**',
+            value='',
             inline=False
         )
-        embed.add_field(name="Original message", value=message.jump_url, inline=False)
+        embed.add_field(name=message.jump_url, value='', inline=False)
         embed.set_image(
             url='https://media1.tenor.com/m/hp1qKBQclPMAAAAC/jujutsu-kaisen-shibuya-arc-sukuna-domain-expansion.gif'
         )

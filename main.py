@@ -4,6 +4,9 @@ import os
 import json
 import datetime
 import unicodedata
+import random
+import time
+from collections import defaultdict, deque
 import psycopg
 from keep_alive import keep_alive
 
@@ -18,6 +21,12 @@ DATABASE_URL = os.getenv('DATABASE_URL')
 DATA_FILE_PATH = "reaction_data.json"
 LEGACY_GUILD_ID = 1129928861736509571
 domain_of_shame_messages_in_progress = set()
+guild_config_cache = {}
+recent_channel_messages = defaultdict(lambda: deque(maxlen=500))
+last_mimic_at = {}
+MIMIC_ACTIVE_WINDOW_SECONDS = 10 * 60
+MIMIC_COOLDOWN_SECONDS = 30 * 60
+MIMIC_TRIGGER_CHANCE = 0.03
 
 async def initialize_database():
     """Create persistent tables and import any legacy JSON data once."""
@@ -50,8 +59,13 @@ async def initialize_database():
                 guild_id BIGINT PRIMARY KEY,
                 channel_id BIGINT NOT NULL,
                 emoji TEXT NOT NULL,
-                threshold INTEGER NOT NULL CHECK (threshold > 0)
+                threshold INTEGER NOT NULL CHECK (threshold > 0),
+                mimic_enabled BOOLEAN NOT NULL DEFAULT FALSE
             )
+        """)
+        await connection.execute("""
+            ALTER TABLE guild_skull_config
+            ADD COLUMN IF NOT EXISTS mimic_enabled BOOLEAN NOT NULL DEFAULT FALSE
         """)
         await connection.execute(
             """
@@ -96,13 +110,18 @@ async def initialize_database():
     print("Connected to Neon PostgreSQL database.")
 
 async def get_guild_skull_config(guild_id):
+    now = time.monotonic()
+    cached = guild_config_cache.get(guild_id)
+    if cached and cached[0] > now:
+        return cached[1]
+
     async with await psycopg.AsyncConnection.connect(
         DATABASE_URL,
         sslmode='require'
     ) as connection:
         cursor = await connection.execute(
             """
-            SELECT channel_id, emoji, threshold
+            SELECT channel_id, emoji, threshold, mimic_enabled
             FROM guild_skull_config
             WHERE guild_id = %s
             """,
@@ -110,12 +129,16 @@ async def get_guild_skull_config(guild_id):
         )
         row = await cursor.fetchone()
         if row is None:
+            guild_config_cache[guild_id] = (now + 30, None)
             return None
-        return {
+        config = {
             'channel_id': row[0],
             'emoji': row[1],
             'threshold': row[2],
+            'mimic_enabled': row[3],
         }
+        guild_config_cache[guild_id] = (now + 30, config)
+        return config
 
 async def set_guild_skull_config(guild_id, channel_id, emoji, threshold):
     async with await psycopg.AsyncConnection.connect(
@@ -134,6 +157,24 @@ async def set_guild_skull_config(guild_id, channel_id, emoji, threshold):
             """,
             (guild_id, channel_id, emoji, threshold)
         )
+    guild_config_cache.pop(guild_id, None)
+    recent_channel_messages.clear()
+
+async def set_guild_mimic_enabled(guild_id, enabled):
+    async with await psycopg.AsyncConnection.connect(
+        DATABASE_URL,
+        sslmode='require'
+    ) as connection:
+        await connection.execute(
+            """
+            UPDATE guild_skull_config
+            SET mimic_enabled = %s
+            WHERE guild_id = %s
+            """,
+            (enabled, guild_id)
+        )
+    guild_config_cache.pop(guild_id, None)
+    recent_channel_messages.clear()
 
 def parse_configured_emoji(value):
     """Parse a Unicode or custom Discord emoji and reject ordinary text."""
@@ -223,6 +264,75 @@ async def on_ready():
 
     activity = discord.Activity(type=discord.ActivityType.watching, name="Skulls")
     await Cilent.change_presence(activity=activity, status=discord.Status.online)
+
+def create_style_mimic(samples):
+    """Create a short generic message using only surface style signals."""
+    templates = (
+        "not gonna lie, that is actually wild",
+        "okay, that was unexpected",
+        "honestly, I did not see that coming",
+        "wait, that is kind of amazing",
+        "I mean, fair enough",
+    )
+    sample = random.choice(samples)
+    generated = random.choice(templates)
+    letters = [character for character in sample if character.isalpha()]
+    if letters:
+        uppercase_ratio = sum(character.isupper() for character in letters) / len(letters)
+        if uppercase_ratio > 0.8:
+            generated = generated.upper()
+        elif uppercase_ratio < 0.1:
+            generated = generated.lower()
+
+    ending = next(
+        (character for character in reversed(sample.rstrip()) if character in "!?…"),
+        None
+    )
+    if ending:
+        generated = generated.rstrip(".!?…") + ending
+    return generated
+
+@Cilent.event
+async def on_message(message):
+    if message.guild is not None and not message.author.bot:
+        content = message.content.strip()
+        is_command = content.startswith(Cilent.command_prefix)
+        has_sensitive_markup = (
+            "http://" in content.lower()
+            or "https://" in content.lower()
+            or "<@" in content
+        )
+        if content and not is_command and not has_sensitive_markup and len(content) <= 500:
+            config = await get_guild_skull_config(message.guild.id)
+            if config and config['mimic_enabled']:
+                now = time.monotonic()
+                channel_messages = recent_channel_messages[message.channel.id]
+                while (
+                    channel_messages
+                    and now - channel_messages[0][0] > MIMIC_ACTIVE_WINDOW_SECONDS
+                ):
+                    channel_messages.popleft()
+
+                channel_messages.append((now, message.author.id, content))
+                active_users = {user_id for _, user_id, _ in channel_messages}
+                last_posted = last_mimic_at.get(
+                    message.channel.id,
+                    now - MIMIC_COOLDOWN_SECONDS
+                )
+                if (
+                    len(active_users) >= 3
+                    and now - last_posted >= MIMIC_COOLDOWN_SECONDS
+                    and random.random() < MIMIC_TRIGGER_CHANCE
+                ):
+                    samples = [
+                        text for _, user_id, text in channel_messages
+                        if user_id == message.author.id
+                    ]
+                    if samples:
+                        await message.channel.send(create_style_mimic(samples))
+                        last_mimic_at[message.channel.id] = now
+
+    await Cilent.process_commands(message)
 
 
 @Cilent.event
@@ -435,6 +545,41 @@ async def skull_setup_error(ctx, error):
 
 @Cilent.command()
 @commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def skull_mimic(ctx, setting: str):
+    """Enable or disable random local style mimicry for an active channel."""
+    normalized_setting = setting.casefold()
+    if normalized_setting not in {'on', 'off'}:
+        await ctx.send("Choose `on` or `off`: `?skull_mimic on`")
+        return
+
+    config = await get_guild_skull_config(ctx.guild.id)
+    if config is None:
+        await ctx.send("Run `?skull_setup` first. Use `?skull_tutorial` for help.")
+        return
+
+    enabled = normalized_setting == 'on'
+    await set_guild_mimic_enabled(ctx.guild.id, enabled)
+    if enabled:
+        await ctx.send(
+            "Random style mimicry is on in active channels. It uses recent "
+            "in-memory messages only, needs 3 active members, and has a "
+            "30-minute cooldown per channel. Turn it off with `?skull_mimic off`."
+        )
+    else:
+        await ctx.send("Random style mimicry is off for this server.")
+
+@skull_mimic.error
+async def skull_mimic_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("You need the Manage Server permission to change this setting.")
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send("Usage: `?skull_mimic on` or `?skull_mimic off`.")
+    else:
+        raise error
+
+@Cilent.command()
+@commands.guild_only()
 async def skull_tutorial(ctx):
     """Explain how server admins can configure skull reaction embeds."""
     embed = discord.Embed(
@@ -468,6 +613,17 @@ async def skull_tutorial(ctx):
             "Give the bot View Channel, Send Messages, and Embed Links in "
             "the destination channel. Enable Server Members and Message "
             "Content intents in the Discord Developer Portal."
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="Optional style mimic",
+        value=(
+            "A server manager can enable the local, randomized style feature "
+            "with `?skull_mimic on` and disable it with `?skull_mimic off`. "
+            "It only considers channels with 3+ human members active in the "
+            "last 10 minutes, uses recent messages in memory, and waits at "
+            "least 30 minutes between posts in a channel."
         ),
         inline=False
     )

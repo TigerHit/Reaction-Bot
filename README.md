@@ -29,11 +29,19 @@ Counts that were already lost before migration cannot be recovered.
 
 Commands:
 
+- `?skull_tutorial` — show setup instructions in Discord.
+- `?skull_setup #channel <count> <emoji>` — configure the current server's
+  embed destination, reaction threshold, and Unicode or custom emoji. Requires
+  Manage Server permission. Example: `?skull_setup #shame 6 💀`.
 - `?skull_ranking` — show the top 10 current non-bot members with skulls.
 - `?skull_members` — list all current non-bot members and their skull counts.
 - `?post_skull_message <message link or ID>` — manually post a message to
-  Domain of Shame; administrators only. Message IDs work when the source
-  message is in the command's channel; message links can target other channels.
+  the configured channel. Requires Manage Server permission.
+
+Each server configures its own channel, emoji, and threshold. The bot needs
+View Channel, Send Messages, and Embed Links permissions in the configured
+destination. Custom emoji must be supplied in Discord's emoji format, such as
+`<:name:id>` or `<a:name:id>`.
 
 The bot requires the Server Members and Message Content privileged intents to
 be enabled in the Discord Developer Portal, in addition to the intents enabled

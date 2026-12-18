@@ -3,6 +3,7 @@ from discord.ext import commands
 import os
 import json
 import datetime
+import unicodedata
 import psycopg
 from keep_alive import keep_alive
 
@@ -44,6 +45,22 @@ async def initialize_database():
                 posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS guild_skull_config (
+                guild_id BIGINT PRIMARY KEY,
+                channel_id BIGINT NOT NULL,
+                emoji TEXT NOT NULL,
+                threshold INTEGER NOT NULL CHECK (threshold > 0)
+            )
+        """)
+        await connection.execute(
+            """
+            INSERT INTO guild_skull_config (guild_id, channel_id, emoji, threshold)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (guild_id) DO NOTHING
+            """,
+            (LEGACY_GUILD_ID, 1174819165987680256, '💀', 6)
+        )
 
         if os.path.exists(DATA_FILE_PATH):
             with open(DATA_FILE_PATH, 'r') as data_file:
@@ -77,6 +94,66 @@ async def initialize_database():
                     (int(message_id),)
                 )
     print("Connected to Neon PostgreSQL database.")
+
+async def get_guild_skull_config(guild_id):
+    async with await psycopg.AsyncConnection.connect(
+        DATABASE_URL,
+        sslmode='require'
+    ) as connection:
+        cursor = await connection.execute(
+            """
+            SELECT channel_id, emoji, threshold
+            FROM guild_skull_config
+            WHERE guild_id = %s
+            """,
+            (guild_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            'channel_id': row[0],
+            'emoji': row[1],
+            'threshold': row[2],
+        }
+
+async def set_guild_skull_config(guild_id, channel_id, emoji, threshold):
+    async with await psycopg.AsyncConnection.connect(
+        DATABASE_URL,
+        sslmode='require'
+    ) as connection:
+        await connection.execute(
+            """
+            INSERT INTO guild_skull_config (guild_id, channel_id, emoji, threshold)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (guild_id)
+            DO UPDATE SET
+                channel_id = EXCLUDED.channel_id,
+                emoji = EXCLUDED.emoji,
+                threshold = EXCLUDED.threshold
+            """,
+            (guild_id, channel_id, emoji, threshold)
+        )
+
+def parse_configured_emoji(value):
+    """Parse a Unicode or custom Discord emoji and reject ordinary text."""
+    value = value.strip()
+    parsed = discord.PartialEmoji.from_str(value)
+    if parsed.id is not None:
+        return parsed
+
+    has_emoji_symbol = False
+    for character in value:
+        category = unicodedata.category(character)
+        codepoint = ord(character)
+        if category in {'So', 'Sk'} or codepoint == 0x20E3:
+            has_emoji_symbol = True
+        elif category not in {'Mn', 'Cf', 'Me'} and not 0xE0020 <= codepoint <= 0xE007F:
+            raise ValueError("Expected a Unicode emoji or custom Discord emoji")
+
+    if not value or not has_emoji_symbol:
+        raise ValueError("Expected a Unicode emoji or custom Discord emoji")
+    return parsed
 
 async def update_skull_count(guild_id, user_id, amount):
     """Atomically update a member's skull count without allowing negatives."""
@@ -150,32 +227,41 @@ async def on_ready():
 
 @Cilent.event
 async def on_reaction_add(reaction, user):
-    if str(reaction.emoji) == '💀':
-        guild = reaction.message.guild
-        if (
-            guild is not None
-            and not user.bot
-            and not reaction.message.author.bot
-            and user.id != reaction.message.author.id
-        ):
-            await update_skull_count(guild.id, reaction.message.author.id, 1)
+    guild = reaction.message.guild
+    if guild is None:
+        return
 
-        if reaction.count >= 6:
-            await send_domain_of_shame(reaction.message)
+    config = await get_guild_skull_config(guild.id)
+    if config is None or str(reaction.emoji) != config['emoji']:
+        return
+
+    if (
+        not user.bot
+        and not reaction.message.author.bot
+        and user.id != reaction.message.author.id
+    ):
+        await update_skull_count(guild.id, reaction.message.author.id, 1)
+
+    if reaction.count >= config['threshold']:
+        await send_domain_of_shame(reaction.message, config['channel_id'])
 
 @Cilent.event
 async def on_reaction_remove(reaction, user):
-    if str(reaction.emoji) == '💀':
-        guild = reaction.message.guild
-        if (
-            guild is not None
-            and not user.bot
-            and not reaction.message.author.bot
-            and user.id != reaction.message.author.id
-        ):
-            await update_skull_count(guild.id, reaction.message.author.id, -1)
+    guild = reaction.message.guild
+    if guild is None:
+        return
 
-async def send_domain_of_shame(message):
+    config = await get_guild_skull_config(guild.id)
+    if (
+        config is not None
+        and str(reaction.emoji) == config['emoji']
+        and not user.bot
+        and not reaction.message.author.bot
+        and user.id != reaction.message.author.id
+    ):
+        await update_skull_count(guild.id, reaction.message.author.id, -1)
+
+async def send_domain_of_shame(message, destination_channel_id):
     """Post a message once to the Domain of Shame channel."""
     message_id = message.id
     if (
@@ -186,9 +272,9 @@ async def send_domain_of_shame(message):
 
     domain_of_shame_messages_in_progress.add(message_id)
     try:
-        channel = Cilent.get_channel(1174819165987680256)
+        channel = Cilent.get_channel(destination_channel_id)
         if channel is None:
-            channel = await Cilent.fetch_channel(1174819165987680256)
+            channel = await Cilent.fetch_channel(destination_channel_id)
 
         embed = discord.Embed(color=14706066)
         embed.set_author(
@@ -286,14 +372,122 @@ async def skull_members(ctx):
 
 @Cilent.command()
 @commands.guild_only()
-@commands.has_guild_permissions(administrator=True)
+@commands.has_guild_permissions(manage_guild=True)
+async def skull_setup(
+    ctx,
+    channel: discord.TextChannel,
+    threshold: int,
+    emoji: str
+):
+    """Configure this server's reaction destination, threshold, and emoji."""
+    if channel.guild.id != ctx.guild.id:
+        await ctx.send("Choose a text channel from this server.")
+        return
+    if threshold < 1:
+        await ctx.send("The reaction threshold must be at least 1.")
+        return
+
+    try:
+        parsed_emoji = parse_configured_emoji(emoji)
+    except ValueError:
+        await ctx.send("Use one Unicode emoji or a custom Discord emoji.")
+        return
+
+    bot_permissions = channel.permissions_for(ctx.guild.me)
+    if not (
+        bot_permissions.view_channel
+        and bot_permissions.send_messages
+        and bot_permissions.embed_links
+    ):
+        await ctx.send(
+            "I need View Channel, Send Messages, and Embed Links permissions "
+            "in that channel."
+        )
+        return
+
+    await set_guild_skull_config(
+        ctx.guild.id,
+        channel.id,
+        str(parsed_emoji),
+        threshold
+    )
+    await ctx.send(
+        f"Skull reactions are configured for {channel.mention}: "
+        f"{parsed_emoji} × {threshold}."
+    )
+
+@skull_setup.error
+async def skull_setup_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("You need the Manage Server permission to configure this bot.")
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(
+            "Usage: `?skull_setup #channel <count> <emoji>` — "
+            "run `?skull_tutorial` for examples."
+        )
+    elif isinstance(error, commands.BadArgument):
+        await ctx.send(
+            "I couldn't read the channel or reaction count. Use a channel "
+            "mention, a positive number, and one emoji."
+        )
+    else:
+        raise error
+
+@Cilent.command()
+@commands.guild_only()
+async def skull_tutorial(ctx):
+    """Explain how server admins can configure skull reaction embeds."""
+    embed = discord.Embed(
+        title="Skull reaction setup",
+        description=(
+            "A server owner or member with **Manage Server** can configure "
+            "the reaction channel, threshold, and emoji."
+        ),
+        color=discord.Color.dark_red()
+    )
+    embed.add_field(
+        name="Configure",
+        value="`?skull_setup #channel <count> <emoji>`\n"
+              "Example: `?skull_setup #domain-of-shame 6 💀`\n"
+              "For a custom emoji, use its server emoji, such as "
+              "`<:skull:123456789012345678>`.",
+        inline=False
+    )
+    embed.add_field(
+        name="What happens",
+        value=(
+            "The bot counts reactions from the configured emoji, posts the "
+            "message embed when it reaches the threshold, and shows counts "
+            "with `?skull_ranking` or `?skull_members`."
+        ),
+        inline=False
+    )
+    embed.add_field(
+        name="Permissions",
+        value=(
+            "Give the bot View Channel, Send Messages, and Embed Links in "
+            "the destination channel. Enable Server Members and Message "
+            "Content intents in the Discord Developer Portal."
+        ),
+        inline=False
+    )
+    await ctx.send(embed=embed)
+
+@Cilent.command()
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
 async def post_skull_message(ctx, message: discord.Message):
-    """Manually post a message to Domain of Shame (administrator only)."""
+    """Manually post a message to this server's configured channel."""
     if message.guild is None or message.guild.id != ctx.guild.id:
         await ctx.send("The message link must point to a message in this server.")
         return
 
-    posted = await send_domain_of_shame(message)
+    config = await get_guild_skull_config(ctx.guild.id)
+    if config is None:
+        await ctx.send("Run `?skull_tutorial` to set up this server first.")
+        return
+
+    posted = await send_domain_of_shame(message, config['channel_id'])
     if posted:
         await ctx.send("Posted that message to Domain of Shame.")
     else:
@@ -302,7 +496,7 @@ async def post_skull_message(ctx, message: discord.Message):
 @post_skull_message.error
 async def post_skull_message_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
-        await ctx.send("Only server administrators can use this command.")
+        await ctx.send("You need the Manage Server permission to use this command.")
     elif isinstance(error, commands.MissingRequiredArgument):
         await ctx.send(
             "Usage: `?post_skull_message <message link>`"

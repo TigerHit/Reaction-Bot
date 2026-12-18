@@ -2,8 +2,8 @@ import discord
 from discord.ext import commands
 import os
 import json
+from collections import defaultdict
 import datetime
-import psycopg
 from keep_alive import keep_alive
 
 keep_alive()
@@ -13,135 +13,42 @@ intents.members = True
 intents.message_content = True
 intents.reactions = True
 
-DATABASE_URL = os.getenv('DATABASE_URL')
-DATA_FILE_PATH = "reaction_data.json"
-LEGACY_GUILD_ID = 1129928861736509571
-domain_of_shame_messages_in_progress = set()
-
-async def initialize_database():
-    """Create persistent tables and import any legacy JSON data once."""
-    if not DATABASE_URL:
-        raise RuntimeError(
-            "DATABASE_URL is not set. Add your Neon connection string to the "
-            "Render service environment."
-        )
-
-    async with await psycopg.AsyncConnection.connect(
-        DATABASE_URL,
-        sslmode='require'
-    ) as connection:
-        await connection.execute("""
-            CREATE TABLE IF NOT EXISTS skull_counts (
-                guild_id BIGINT NOT NULL,
-                user_id BIGINT NOT NULL,
-                count BIGINT NOT NULL DEFAULT 0 CHECK (count >= 0),
-                PRIMARY KEY (guild_id, user_id)
-            )
-        """)
-        await connection.execute("""
-            CREATE TABLE IF NOT EXISTS domain_of_shame_messages (
-                message_id BIGINT PRIMARY KEY,
-                posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-        """)
-
-        if os.path.exists(DATA_FILE_PATH):
-            with open(DATA_FILE_PATH, 'r') as data_file:
-                data = json.load(data_file)
-            if not isinstance(data, dict):
-                raise ValueError(f"{DATA_FILE_PATH} must contain a JSON object")
-
-            stored_counts = data.get('user_received_skull_reactions', {})
-            if isinstance(stored_counts, dict):
-                for user_id, count in stored_counts.items():
-                    await connection.execute(
-                        """
-                        INSERT INTO skull_counts (guild_id, user_id, count)
-                        VALUES (%s, %s, %s)
-                        ON CONFLICT (guild_id, user_id) DO NOTHING
-                        """,
-                        (LEGACY_GUILD_ID, int(user_id), max(0, int(count)))
-                    )
-
-            stored_messages = data.get(
-                'domain_of_shame',
-                data.get('domain_of_shame_messages', [])
-            )
-            for message_id in stored_messages:
-                await connection.execute(
-                    """
-                    INSERT INTO domain_of_shame_messages (message_id)
-                    VALUES (%s)
-                    ON CONFLICT (message_id) DO NOTHING
-                    """,
-                    (int(message_id),)
-                )
-
-async def update_skull_count(guild_id, user_id, amount):
-    """Atomically update a member's skull count without allowing negatives."""
-    async with await psycopg.AsyncConnection.connect(
-        DATABASE_URL,
-        sslmode='require'
-    ) as connection:
-        await connection.execute(
-            """
-            INSERT INTO skull_counts (guild_id, user_id, count)
-            VALUES (%s, %s, GREATEST(0, %s))
-            ON CONFLICT (guild_id, user_id)
-            DO UPDATE SET count = GREATEST(0, skull_counts.count + %s)
-            """,
-            (guild_id, user_id, amount, amount)
-        )
-
-async def get_skull_counts(guild_id):
-    """Return stored skull counts for one server."""
-    async with await psycopg.AsyncConnection.connect(
-        DATABASE_URL,
-        sslmode='require'
-    ) as connection:
-        cursor = await connection.execute(
-            "SELECT user_id, count FROM skull_counts WHERE guild_id = %s",
-            (guild_id,)
-        )
-        return {user_id: count for user_id, count in await cursor.fetchall()}
-
-async def was_posted_to_domain_of_shame(message_id):
-    async with await psycopg.AsyncConnection.connect(
-        DATABASE_URL,
-        sslmode='require'
-    ) as connection:
-        cursor = await connection.execute(
-            "SELECT 1 FROM domain_of_shame_messages WHERE message_id = %s",
-            (message_id,)
-        )
-        return await cursor.fetchone() is not None
-
-async def mark_posted_to_domain_of_shame(message_id):
-    async with await psycopg.AsyncConnection.connect(
-        DATABASE_URL,
-        sslmode='require'
-    ) as connection:
-        await connection.execute(
-            """
-            INSERT INTO domain_of_shame_messages (message_id)
-            VALUES (%s)
-            ON CONFLICT (message_id) DO NOTHING
-            """,
-            (message_id,)
-        )
-
-class ReactionBot(commands.Bot):
-    async def setup_hook(self):
-        await initialize_database()
-
-Cilent = ReactionBot(command_prefix='?',
+Cilent = commands.Bot(command_prefix='?',
                       description='A reaction to showcase deez nuts.',
                       intents=intents)
+
+# Path to the JSON file for storing data
+DATA_FILE_PATH = "reaction_data.json"
+
+# Dictionary to store total 💀 reactions **received** by each user
+user_received_skull_reactions = defaultdict(int)
+
+# Dictionary to store the message IDs for Domain of Shame
+domain_of_shame_messages = set()
+
+def load_data():
+    """Loads the reaction data from a JSON file."""
+    global user_received_skull_reactions, domain_of_shame_messages
+    if os.path.exists(DATA_FILE_PATH):
+        with open(DATA_FILE_PATH, 'r') as file:
+            data = json.load(file)
+            user_received_skull_reactions = defaultdict(int, data.get('user_received_skull_reactions', {}))
+            domain_of_shame_messages = set(data.get('domain_of_shame', []))
+
+def save_data():
+    """Saves the reaction data to a JSON file."""
+    data = {
+        'user_received_skull_reactions': dict(user_received_skull_reactions),
+        'domain_of_shame': list(domain_of_shame_messages)
+    }
+    with open(DATA_FILE_PATH, 'w') as file:
+        json.dump(data, file, indent=4)
 
 @Cilent.event
 async def on_ready():
     print(f'Logged in as {Cilent.user} (ID: {Cilent.user.id})')
     print('--------')
+    load_data()  # Load the data when the bot starts
 
     activity = discord.Activity(type=discord.ActivityType.watching, name="Skulls")
     await Cilent.change_presence(activity=activity, status=discord.Status.online)
@@ -149,149 +56,88 @@ async def on_ready():
 
 @Cilent.event
 async def on_reaction_add(reaction, user):
-    if str(reaction.emoji) == '💀':
-        guild = reaction.message.guild
-        if (
-            guild is not None
-            and not user.bot
-            and not reaction.message.author.bot
-            and user.id != reaction.message.author.id
-        ):
-            await update_skull_count(guild.id, reaction.message.author.id, 1)
+    if reaction.emoji == '💀':
+        # Update the user who received the 💀 reaction (not the one who added it)
+        if user != reaction.message.author:  # Don't count reactions by the author
+            user_received_skull_reactions[reaction.message.author.id] += 1
+            print(f"Updated {reaction.message.author.id} with {user_received_skull_reactions[reaction.message.author.id]} reactions")  # Debugging
 
-        if reaction.count >= 6:
-            await send_domain_of_shame(reaction.message)
+        # If the message reaches 6 reactions, send it to Domain of Shame
+        if reaction.count == 6 and reaction.message.id not in domain_of_shame_messages:
+            domain_of_shame_messages.add(reaction.message.id)
+            save_data()  # Save data after adding to Domain of Shame
+            await send_domain_of_shame(reaction)
 
 @Cilent.event
 async def on_reaction_remove(reaction, user):
-    if str(reaction.emoji) == '💀':
-        guild = reaction.message.guild
-        if (
-            guild is not None
-            and not user.bot
-            and not reaction.message.author.bot
-            and user.id != reaction.message.author.id
-        ):
-            await update_skull_count(guild.id, reaction.message.author.id, -1)
+    if reaction.emoji == '💀':
+        # Update the user who received the 💀 reaction (not the one who added it)
+        if user != reaction.message.author:  # Don't count reactions by the author
+            user_received_skull_reactions[reaction.message.author.id] -= 1
+            print(f"Updated {reaction.message.author.id} with {user_received_skull_reactions[reaction.message.author.id]} reactions (removed)")  # Debugging
 
-async def send_domain_of_shame(message):
-    """Post a message once to the Domain of Shame channel."""
-    message_id = message.id
-    if (
-        message_id in domain_of_shame_messages_in_progress
-        or await was_posted_to_domain_of_shame(message_id)
-    ):
-        return False
+        save_data()  # Save data after removing the reaction
 
-    domain_of_shame_messages_in_progress.add(message_id)
-    try:
-        channel = Cilent.get_channel(1174819165987680256)
-        if channel is None:
-            channel = await Cilent.fetch_channel(1174819165987680256)
+async def send_domain_of_shame(reaction):
+    """Send the message to the Domain of Shame channel."""
+    guild = Cilent.get_guild(1129928861736509571)
+    schannel = guild.get_channel(1174819165987680256)  # Domain of Shame channel ID
+    message = reaction.message
 
-        embed = discord.Embed(color=14706066)
-        embed.set_author(
-            name=message.author.display_name,
-            icon_url=message.author.display_avatar.url
-        )
-        embed.add_field(
-            name="Message",
-            value=message.content[:1024] or "*No text content*",
-            inline=False
-        )
-        embed.add_field(name="Original message", value=message.jump_url, inline=False)
-        embed.set_image(
-            url='https://media1.tenor.com/m/hp1qKBQclPMAAAAC/jujutsu-kaisen-shibuya-arc-sukuna-domain-expansion.gif'
-        )
+    embed = discord.Embed(color=14706066)  # Color for the embed
+    embed.set_author(name=message.author.name, icon_url=message.author.avatar)
+    embed.add_field(name=f'"{message.content}"', value='')
+    embed.add_field(name=message.jump_url, value='')
+    embed.set_image(url='https://media1.tenor.com/m/hp1qKBQclPMAAAAC/jujutsu-kaisen-shibuya-arc-sukuna-domain-expansion.gif')
 
-        for attachment in message.attachments:
-            if attachment.content_type and attachment.content_type.startswith('image/'):
-                embed.set_image(url=attachment.url)
-                break
+    if len(message.attachments) > 0:
+        embed.set_image(url=message.attachments[0].url)
 
-        embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-        await channel.send(embed=embed)
-        await mark_posted_to_domain_of_shame(message_id)
-        return True
-    finally:
-        domain_of_shame_messages_in_progress.discard(message_id)
+    embed.timestamp = datetime.datetime.now()
+    await schannel.send(embed=embed)
 
-async def get_human_guild_members(guild):
-    """Fetch all current human members so results exclude bots and departed users."""
-    return [
-        member async for member in guild.fetch_members(limit=None)
-        if not member.bot
-    ]
+async def generate_user_leaderboard_embed(top=5):
+    """Generates an embed for the top users with the most 💀 reactions received."""
+    # Debugging: Check the contents of the dictionary
+    print(f"Current user_received_skull_reactions: {dict(user_received_skull_reactions)}")
+
+    # Sort users by the number of reactions
+    sorted_users = sorted(user_received_skull_reactions.items(), key=lambda item: item[1], reverse=True)
+    
+    embed = discord.Embed(title="💀 Skull Reaction Leaderboard 💀", color=discord.Color.dark_red())
+    embed.description = f"Top {top} users with the most 💀 reactions received."
+
+    # Debugging: Check how many users are in the leaderboard
+    print(f"Top {top} users sorted: {sorted_users[:top]}")
+
+    for i, (user_id, count) in enumerate(sorted_users[:top], start=1):
+        try:
+            # Try to fetch the user by ID from the API (even if not cached)
+            user = await Cilent.fetch_user(user_id)
+            embed.add_field(
+                name=f"{i}. {user.display_name}",
+                value=f"{count} 💀 reactions received",
+                inline=False
+            )
+        except discord.NotFound:
+            embed.add_field(
+                name=f"{i}. User not found",
+                value="Could not fetch the user.",
+                inline=False
+            )
+        except discord.Forbidden:
+            embed.add_field(
+                name=f"{i}. No permission to access user",
+                value="The bot cannot access this user's data.",
+                inline=False
+            )
+
+    return embed
 
 @Cilent.command()
-@commands.guild_only()
-async def skull_ranking(ctx):
-    """Show the ten current members with the most skulls received."""
-    members = await get_human_guild_members(ctx.guild)
-    counts = await get_skull_counts(ctx.guild.id)
-    ranked_members = sorted(
-        (
-            (member, counts.get(member.id, 0))
-            for member in members
-        ),
-        key=lambda item: (-item[1], item[0].display_name.casefold())
-    )
-    ranked_members = [(member, count) for member, count in ranked_members if count > 0][:10]
-
-    embed = discord.Embed(
-        title="💀 Skull Reaction Leaderboard 💀",
-        description="Top 10 members by skull reactions received.",
-        color=discord.Color.dark_red()
-    )
-    if ranked_members:
-        embed.description += "\n\n" + "\n".join(
-            f"**{rank}.** {discord.utils.escape_markdown(member.display_name)} — {count} 💀"
-            for rank, (member, count) in enumerate(ranked_members, start=1)
-        )
-    else:
-        embed.description += "\n\nNo skull reactions have been recorded yet."
+async def skull_ranking(ctx, top: int = 5):
+    embed = await generate_user_leaderboard_embed(top)
     await ctx.send(embed=embed)
-
-@Cilent.command()
-@commands.guild_only()
-async def skull_members(ctx):
-    """List every current non-bot member and their skull count."""
-    members = await get_human_guild_members(ctx.guild)
-    counts = await get_skull_counts(ctx.guild.id)
-    members.sort(key=lambda member: member.display_name.casefold())
-    lines = [
-        f"{discord.utils.escape_mentions(discord.utils.escape_markdown(member.display_name))}: "
-        f"{counts.get(member.id, 0)} 💀"
-        for member in members
-    ]
-
-    if not lines:
-        await ctx.send("There are no human members in this server.")
-        return
-
-    chunks = []
-    current_chunk = "Skull counts for all non-bot members:\n"
-    for line in lines:
-        if len(current_chunk) + len(line) + 1 > 1900:
-            chunks.append(current_chunk)
-            current_chunk = ""
-        current_chunk += f"{line}\n"
-    if current_chunk:
-        chunks.append(current_chunk)
-
-    for chunk in chunks:
-        await ctx.send(chunk)
-
-@Cilent.command()
-@commands.guild_only()
-@commands.has_guild_permissions(administrator=True)
-async def post_skull_message(ctx, message: discord.Message):
-    """Manually post a message to Domain of Shame (administrator only)."""
-    posted = await send_domain_of_shame(message)
-    if posted:
-        await ctx.send("Posted that message to Domain of Shame.")
-    else:
-        await ctx.send("That message has already been posted to Domain of Shame.")
 
 @Cilent.command()
 async def kys(ctx):

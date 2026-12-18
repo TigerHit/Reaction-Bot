@@ -1,6 +1,4 @@
 {
-    "domain_of_shame_messages": []
-      ,
-      "user_received_skull_reactions": []
-
-    }
+    "domain_of_shame": [],
+    "user_received_skull_reactions": {}
+}

@@ -287,11 +287,52 @@ async def skull_members(ctx):
 @commands.has_guild_permissions(administrator=True)
 async def post_skull_message(ctx, message: discord.Message):
     """Manually post a message to Domain of Shame (administrator only)."""
+    if message.guild is None or message.guild.id != ctx.guild.id:
+        await ctx.send("The message link must point to a message in this server.")
+        return
+
     posted = await send_domain_of_shame(message)
     if posted:
         await ctx.send("Posted that message to Domain of Shame.")
     else:
         await ctx.send("That message has already been posted to Domain of Shame.")
+
+@post_skull_message.error
+async def post_skull_message_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("Only server administrators can use this command.")
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(
+            "Usage: `?post_skull_message <message link>`"
+        )
+    elif isinstance(error, commands.BadArgument):
+        await ctx.send(
+            "I couldn't find that message. Use its full Discord message link, "
+            "and make sure I can view the source channel."
+        )
+    elif isinstance(error, commands.NoPrivateMessage):
+        await ctx.send("Use this command in the server containing the message.")
+    elif isinstance(error, commands.CommandInvokeError):
+        cause = error.original
+        if isinstance(cause, discord.Forbidden):
+            await ctx.send(
+                "I couldn't access the source message or post the embed. "
+                "Check that I can view the source channel and that the "
+                "Domain of Shame channel allows me to view it, send messages, "
+                "and embed links."
+            )
+        elif isinstance(cause, discord.NotFound):
+            await ctx.send(
+                "I couldn't find that message or the configured destination "
+                "channel. Check the message link and channel configuration."
+            )
+        else:
+            print(f"Manual skull post failed: {cause!r}")
+            await ctx.send(
+                "The post failed unexpectedly. Please check the bot's Render logs."
+            )
+    else:
+        raise error
 
 @Cilent.command()
 async def kys(ctx):

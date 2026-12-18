@@ -67,6 +67,13 @@ async def initialize_database():
             ALTER TABLE guild_skull_config
             ADD COLUMN IF NOT EXISTS mimic_enabled BOOLEAN NOT NULL DEFAULT FALSE
         """)
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS guild_mimic_excluded_channels (
+                guild_id BIGINT NOT NULL,
+                channel_id BIGINT NOT NULL,
+                PRIMARY KEY (guild_id, channel_id)
+            )
+        """)
         await connection.execute(
             """
             INSERT INTO guild_skull_config (guild_id, channel_id, emoji, threshold)
@@ -131,11 +138,22 @@ async def get_guild_skull_config(guild_id):
         if row is None:
             guild_config_cache[guild_id] = (now + 30, None)
             return None
+        excluded_cursor = await connection.execute(
+            """
+            SELECT channel_id
+            FROM guild_mimic_excluded_channels
+            WHERE guild_id = %s
+            """,
+            (guild_id,)
+        )
         config = {
             'channel_id': row[0],
             'emoji': row[1],
             'threshold': row[2],
             'mimic_enabled': row[3],
+            'mimic_excluded_channels': {
+                channel_id for (channel_id,) in await excluded_cursor.fetchall()
+            },
         }
         guild_config_cache[guild_id] = (now + 30, config)
         return config
@@ -175,6 +193,32 @@ async def set_guild_mimic_enabled(guild_id, enabled):
         )
     guild_config_cache.pop(guild_id, None)
     recent_channel_messages.clear()
+
+async def set_mimic_channel_excluded(guild_id, channel_id, excluded):
+    async with await psycopg.AsyncConnection.connect(
+        DATABASE_URL,
+        sslmode='require'
+    ) as connection:
+        if excluded:
+            await connection.execute(
+                """
+                INSERT INTO guild_mimic_excluded_channels (guild_id, channel_id)
+                VALUES (%s, %s)
+                ON CONFLICT (guild_id, channel_id) DO NOTHING
+                """,
+                (guild_id, channel_id)
+            )
+        else:
+            await connection.execute(
+                """
+                DELETE FROM guild_mimic_excluded_channels
+                WHERE guild_id = %s AND channel_id = %s
+                """,
+                (guild_id, channel_id)
+            )
+    guild_config_cache.pop(guild_id, None)
+    recent_channel_messages.pop(channel_id, None)
+    last_mimic_at.pop(channel_id, None)
 
 def parse_configured_emoji(value):
     """Parse a Unicode or custom Discord emoji and reject ordinary text."""
@@ -304,7 +348,11 @@ async def on_message(message):
         )
         if content and not is_command and not has_sensitive_markup and len(content) <= 500:
             config = await get_guild_skull_config(message.guild.id)
-            if config and config['mimic_enabled']:
+            if (
+                config
+                and config['mimic_enabled']
+                and message.channel.id not in config['mimic_excluded_channels']
+            ):
                 now = time.monotonic()
                 channel_messages = recent_channel_messages[message.channel.id]
                 while (
@@ -580,6 +628,30 @@ async def skull_mimic_error(ctx, error):
 
 @Cilent.command()
 @commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def skull_mimic_exclude(ctx, channel: discord.TextChannel):
+    """Prevent random style mimicry from posting in a channel."""
+    if channel.guild.id != ctx.guild.id:
+        await ctx.send("Choose a text channel from this server.")
+        return
+
+    await set_mimic_channel_excluded(ctx.guild.id, channel.id, True)
+    await ctx.send(f"Random mimic messages are disabled in {channel.mention}.")
+
+@Cilent.command()
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def skull_mimic_include(ctx, channel: discord.TextChannel):
+    """Allow random style mimicry in a previously excluded channel."""
+    if channel.guild.id != ctx.guild.id:
+        await ctx.send("Choose a text channel from this server.")
+        return
+
+    await set_mimic_channel_excluded(ctx.guild.id, channel.id, False)
+    await ctx.send(f"Random mimic messages are allowed in {channel.mention}.")
+
+@Cilent.command()
+@commands.guild_only()
 async def skull_tutorial(ctx):
     """Explain how server admins can configure skull reaction embeds."""
     embed = discord.Embed(
@@ -621,6 +693,8 @@ async def skull_tutorial(ctx):
         value=(
             "A server manager can enable the local, randomized style feature "
             "with `?skull_mimic on` and disable it with `?skull_mimic off`. "
+            "Exclude sensitive channels with `?skull_mimic_exclude #channel`; "
+            "restore them with `?skull_mimic_include #channel`. "
             "It only considers channels with 3+ human members active in the "
             "last 10 minutes, uses recent messages in memory, and waits at "
             "least 30 minutes between posts in a channel."

@@ -35,6 +35,9 @@ Commands:
   Manage Server permission. Example: `?skull_setup #shame 6 💀`.
 - `?skull_mimic on` / `?skull_mimic off` — enable or disable optional random
   style mimicry. Requires Manage Server permission and is off by default.
+- `?skull_mimic_exclude #channel` — block mimic messages in sensitive channels
+  such as vent or serious-topic channels. `?skull_mimic_include #channel`
+  removes that exclusion. Both require Manage Server permission.
 - `?skull_ranking` — show the top 10 current non-bot members with skulls.
 - `?skull_members` — list all current non-bot members and their skull counts.
 - `?post_skull_message <message link or ID>` — manually post a message to
@@ -49,7 +52,9 @@ The optional style feature only uses lightweight local style signals from
 recent messages held in memory; it does not call an AI service or persist chat
 history. It considers a channel active when 3 or more human members have
 spoken in the last 10 minutes, has a 30-minute per-channel cooldown, and
-generates generic phrases adjusted for capitalization and punctuation.
+generates generic phrases adjusted for capitalization and punctuation. Manage
+Server users should exclude vent, support, and serious-topic channels before
+enabling it.
 
 The bot requires the Server Members and Message Content privileged intents to
 be enabled in the Discord Developer Portal, in addition to the intents enabled
